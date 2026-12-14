@@ -1,0 +1,220 @@
+// ============================================
+// background.js — Service Worker
+// 负责：注入内容脚本、聚合扫描结果、CORS 代理抓图、实时新图转发
+// ============================================
+
+const RESTRICTED = /^(chrome|edge|about|devtools|view-source|chrome-extension|chrome-error|chrome-search|data|blob):/;
+
+function isRestricted(url) {
+  return !url || RESTRICTED.test(url) ||
+    /^https?:\/\/(chrome\.google\.com\/webstore|chromewebstore\.google\.com|microsoftedge\.microsoft\.com\/addons|addons\.mozilla\.org)/.test(url);
+}
+
+function isAllowedFetchUrl(url) {
+  try {
+    const u = new URL(url);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && !/^https?:\/\/(chrome\.google\.com|chromewebstore\.google\.com)/.test(url);
+  } catch { return false; }
+}
+
+// 获取当前活动标签页的所有图片
+async function getImagesFromActiveTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.id) throw new Error('没有找到活动标签页');
+  if (isRestricted(tab.url)) throw new Error('当前页面是浏览器内部页面，无法扫描');
+  // 确保内容脚本已注入（页面可能在安装扩展之前就打开了）
+  try {
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+  } catch (e) {
+    // 可能已通过 manifest 注入，忽略
+  }
+  const resp = await chrome.tabs.sendMessage(tab.id, { type: 'EXTRACT_IMAGES' });
+  if (!resp || !resp.success) throw new Error((resp && resp.error) || '内容脚本无响应');
+  // 开启实时监控：无限滚动页面（如拼多多）滚动时自动补抓新图
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: 'START_LIVE_MONITOR' });
+  } catch (e) { /* ignore */ }
+  return { images: resp.images || [], tabUrl: tab.url, tabTitle: tab.title || '' };
+}
+
+// 绕过 CORS 抓取图片为 data URL（后台拥有 <all_urls> host 权限）
+async function fetchImageAsDataUrl(url) {
+  if (!isAllowedFetchUrl(url)) throw new Error('不允许抓取该地址');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const resp = await fetch(url, { headers: { Accept: 'image/*' }, signal: controller.signal });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    if (!isAllowedFetchUrl(resp.url)) throw new Error('重定向到不允许的地址');
+    const buf = await resp.arrayBuffer();
+    let type = resp.headers.get('content-type') || '';
+    if (!type.startsWith('image/')) {
+      type = detectMime(new Uint8Array(buf)) || 'application/octet-stream';
+    }
+    let bin = '';
+    const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return 'data:' + type + ';base64,' + btoa(bin);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 通过文件魔数简单探测图片类型
+function detectMime(bytes) {
+  const head = Array.from(bytes.slice(0, 12)).map(b => b.toString(16).padStart(2, '0')).join('');
+  if (head.startsWith('ffd8ff')) return 'image/jpeg';
+  if (head.startsWith('89504e47')) return 'image/png';
+  if (head.startsWith('474946')) return 'image/gif';
+  if (head.startsWith('52494646') && head.slice(16, 24) === '57454250') return 'image/webp';
+  if (head.startsWith('3c737667')) return 'image/svg+xml';
+  if (head.startsWith('424d')) return 'image/bmp';
+  return null;
+}
+
+// 获取图片元信息（文件大小），HEAD 优先，失败回退 GET
+async function fetchImageMeta(url) {
+  if (!isAllowedFetchUrl(url)) throw new Error('不允许抓取该地址');
+  // HEAD
+  try {
+    const r = await fetch(url, { method: 'HEAD', headers: { Accept: 'image/*' } });
+    if (r.ok) {
+      const len = parseInt(r.headers.get('content-length') || '0', 10);
+      return { size: len > 0 ? len : null, contentType: r.headers.get('content-type') || '' };
+    }
+  } catch (e) { /* fallback */ }
+  // GET 读头部后即中止
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const r = await fetch(url, { headers: { Accept: 'image/*' }, signal: controller.signal });
+    if (r.ok) {
+      const len = parseInt(r.headers.get('content-length') || '0', 10);
+      return { size: len > 0 ? len : null, contentType: r.headers.get('content-type') || '' };
+    }
+  } catch (e) { /* ignore */ } finally {
+    clearTimeout(timer);
+  }
+  return { size: null, contentType: '' };
+}
+
+// ============================================
+// 下载命名强制（成熟方案）
+// 背景：近期 Chromium 已不再为 blob/data URL 应用 downloads.download 的
+// filename 参数，文件名会退化为 UUID 或「下载.zip」之类的兜底名。
+// 唯一可靠通道：downloads.onDeterminingFilename —— 在浏览器决定文件名时
+// 用 suggest() 强制改写。Ui.Vision 等成熟项目即此方案。
+// 匹配方式：data URL 的 mediatype 中注入短 token（位于 URL 前 256 字符内，
+// 可穿越 Chromium 对下载项 url 的 256 字符截断），用 token 精确匹配。
+// ============================================
+
+// 待命名的下载：token → 目标文件名（带过期时间防泄漏）
+// 同时持久化到 chrome.storage.session —— MV3 的 service worker 可能被回收重建，
+// 若仅存内存，回收后 onDeterminingFilename 触发时新实例拿不到登记表（Ui.Vision 踩过的坑）。
+const pendingNames = new Map();
+
+function persistPendingNames() {
+  try {
+    chrome.storage.session.set({ pendingNames: JSON.stringify(Array.from(pendingNames.entries())) });
+  } catch (e) { /* ignore */ }
+}
+function setPendingName(token, filename, ttl = 60000) {
+  pendingNames.set(token, { filename, expires: Date.now() + ttl });
+  persistPendingNames();
+}
+function takePendingName(token) {
+  const entry = pendingNames.get(token);
+  if (!entry) return null;
+  pendingNames.delete(token);
+  persistPendingNames();
+  if (entry.expires < Date.now()) return null;
+  return entry.filename;
+}
+async function resolvePendingName(token) {
+  if (!token) return null;
+  const inMem = takePendingName(token);
+  if (inMem) return inMem;
+  // 兜底：SW 刚被回收重建时，从 storage.session 恢复
+  try {
+    const data = await chrome.storage.session.get('pendingNames');
+    if (data && data.pendingNames) {
+      const map = new Map(JSON.parse(data.pendingNames));
+      const entry = map.get(token);
+      if (entry && entry.expires > Date.now()) {
+        map.delete(token);
+        try { chrome.storage.session.set({ pendingNames: JSON.stringify(Array.from(map.entries())) }); } catch (e) {}
+        return entry.filename;
+      }
+    }
+  } catch (e) { /* ignore */ }
+  return null;
+}
+
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  const isMine = item.byExtensionId === chrome.runtime.id;
+  const url = String(item.finalUrl || item.url || '');
+  // 从下载项 URL 前缀中解析 token（穿越 256 字符截断）
+  const m = url.match(/;token=([A-Za-z0-9]{8});/);
+  const token = isMine && m ? m[1] : null;
+  resolvePendingName(token).then((name) => {
+    // 诊断记录：供弹窗状态栏/排查看
+    try {
+      chrome.storage.local.set({
+        lastForcedDownloadName: name || '',
+        lastDeterminingInfo: {
+          id: item.id,
+          mine: isMine,
+          token: token || '',
+          suggested: name || '',
+          urlPrefix: url.slice(0, 120)
+        }
+      });
+    } catch (e) {}
+    if (name) {
+      // 强制应用自定义文件名；同名冲突自动加 (1)
+      suggest({ filename: name, conflictAction: 'uniquify' });
+    } else {
+      suggest(); // 非本扩展下载或未登记，放行默认行为
+    }
+  });
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg.type !== 'string') return;
+
+  if (msg.type === 'GET_IMAGES') {
+    getImagesFromActiveTab()
+      .then((r) => sendResponse({ success: true, images: r.images, tabUrl: r.tabUrl, tabTitle: r.tabTitle }))
+      .catch((e) => sendResponse({ success: false, error: e.message }));
+    return true; // 异步响应
+  }
+
+  if (msg.type === 'FETCH_IMAGE_DATA') {
+    fetchImageAsDataUrl(msg.url)
+      .then((dataUrl) => sendResponse({ success: true, dataUrl }))
+      .catch((e) => sendResponse({ success: false, error: e.message }));
+    return true;
+  }
+
+  if (msg.type === 'FETCH_IMAGE_META') {
+    fetchImageMeta(msg.url)
+      .then((meta) => sendResponse({ success: true, size: meta.size, contentType: meta.contentType }))
+      .catch((e) => sendResponse({ success: false, error: e.message }));
+    return true;
+  }
+
+  // 内容脚本发现的实时新图 → 转发给打开的弹窗
+  if (msg.type === 'IMAGES_DISCOVERED') {
+    try {
+      chrome.runtime.sendMessage({ type: 'IMAGES_DISCOVERED', images: msg.images || [] }).catch(() => {});
+    } catch (e) { /* ignore */ }
+    return;
+  }
+
+  // 弹窗在发起下载前登记目标文件名（用 data URL 中注入的 token 匹配）
+  if (msg.type === 'PREPARE_DOWNLOAD_NAME') {
+    if (msg.token && msg.filename) setPendingName(msg.token, msg.filename);
+    sendResponse({ ok: true });
+    return;
+  }
+});

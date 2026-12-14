@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>图片批量下载器</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="title">
+      <span id="count">0</span> 张图片
+      <span id="pageTitle" class="page-title"></span>
+    </div>
+    <div class="actions">
+      <button id="btnRescan" title="重新扫描">刷新</button>
+      <button id="btnSelectAll">全选</button>
+      <button id="btnClear">清空</button>
+      <button id="btnSettings" title="下载设置">设置</button>
+      <button id="btnOpenWin" title="在可自由拉伸的大窗口中查看（一次看更多图）">⤢ 展开</button>
+      <button id="btnDownloadZip" class="primary" disabled>打包 ZIP</button>
+    </div>
+  </header>
+
+  <!-- 下载设置面板 -->
+  <section id="settingsPanel" class="settings-panel" hidden>
+    <div class="setting-row">
+      <label class="setting-label" for="setDir">下载子目录</label>
+      <input type="text" id="setDir" placeholder="如 images/2026-09，留空 = 下载文件夹根目录">
+      <span class="setting-hint">相对「下载文件夹」的子路径，多级用 / 分隔，会自动创建</span>
+    </div>
+    <div class="setting-row">
+      <label class="setting-label" for="setName">压缩包名称</label>
+      <input type="text" id="setName" placeholder="{domain}_{date}">
+      <span class="setting-hint">支持令牌：{domain} {date} {time} {count}，可组合如 {domain}_{count}张_{date}</span>
+    </div>
+    <div class="setting-row">
+      <label class="setting-label" for="setFormat">下载格式</label>
+      <select id="setFormat">
+        <option value="">原始格式</option>
+        <option value="png">PNG</option>
+        <option value="jpg">JPG</option>
+        <option value="webp">WebP</option>
+      </select>
+      <span class="setting-hint">下载时将图片转换为所选格式（canvas 转换，原版 Image Harvest 中为 Pro 付费功能）</span>
+    </div>
+    <div class="setting-actions">
+      <button id="btnSaveSettings" class="primary">保存设置</button>
+      <button id="btnResetSettings">恢复默认</button>
+    </div>
+  </section>
+
+  <section class="filters">
+    <label class="f-item"><input type="checkbox" id="fOnlyImg"> 仅 &lt;img&gt;</label>
+    <label class="f-item"><input type="checkbox" id="fVisible"> 仅可见</label>
+    <label class="f-item"><input type="checkbox" id="fNoAvatar" checked> 排除头像</label>
+    <label class="f-item">最小宽 <input type="number" id="fMinW" min="0" value="96" style="width:52px"></label>
+    <label class="f-item">最小高 <input type="number" id="fMinH" min="0" value="96" style="width:52px"></label>
+    <select id="fFormat">
+      <option value="">全部格式</option>
+      <option value="jpg">jpg</option>
+      <option value="png">png</option>
+      <option value="webp">webp</option>
+      <option value="gif">gif</option>
+      <option value="svg">svg</option>
+      <option value="video">video</option>
+    </select>
+    <select id="fSort">
+      <option value="area-desc" selected>尺寸从大到小</option>
+      <option value="area-asc">尺寸从小到大</option>
+      <option value="default">扫描顺序</option>
+      <option value="format">按格式</option>
+    </select>
+    <label class="f-item"><input type="checkbox" id="fSel"> 仅已勾选</label>
+  </section>
+
+  <main id="grid" class="grid"></main>
+
+  <footer id="status" class="status"></footer>
+  <div id="diag" class="diag" hidden>
+    <div class="diag-title">上次下载诊断 <button id="btnDiagClose" title="关闭">×</button></div>
+    <div id="diagBody" class="diag-body"></div>
+    <div class="diag-title" style="margin-top:8px;">视频诊断 <button id="btnVideoDiag" title="检查页面里视频的存在形态">检测</button></div>
+    <div id="videoDiagBody" class="diag-body"></div>
+  </div>
+  <footer id="versionBar" class="version-bar">图片批量下载器 <span id="ver">v1.3.0</span></footer>
+
+  <script src="jszip.min.js"></script>
+  <script src="naming-utils.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

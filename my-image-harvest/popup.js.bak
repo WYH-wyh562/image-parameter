@@ -1,0 +1,597 @@
+// ============================================
+// popup.js — 弹出界面逻辑
+// 卡片式布局：大缩略图 + 格式/分辨率/大小 + URL + 单项操作
+// 功能：筛选/排序/勾选/实时新图/打包 ZIP 下载
+// ============================================
+
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const grid = $('grid');
+  const statusEl = $('status');
+  const selected = new Set(); // 保存选中图片的 url
+
+  let allImages = [];
+  let tabTitle = '';
+  let tabUrl = '';
+
+  // 下载设置：dir = 下载文件夹下的子路径；name = 压缩包命名模板；format = 转换格式(空=原始)
+  const DEFAULT_SETTINGS = { dir: '', name: '{domain}_{date}', format: '' };
+  let settings = { ...DEFAULT_SETTINGS };
+
+  // 用令牌替换生成目标文件名/路径
+  function buildTargetName(template, count) {
+    const pad = (n) => String(n).padStart(2, '0');
+    const now = new Date();
+    const map = {
+      '{domain}': getDomain(tabUrl) || 'images',
+      '{date}': `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`,
+      '{time}': `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`,
+      '{count}': String(count)
+    };
+    let name = template;
+    for (const k of Object.keys(map)) name = name.split(k).join(map[k]);
+    // 清洗：路径分隔符外的非法字符替换，去掉首尾空白与点
+    name = name.replace(/[\\:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim();
+    return name || 'images';
+  }
+
+  // 清洗用户输入的子目录路径：只允许字母数字、_、-、/、中文
+  function sanitizeDir(dir) {
+    return String(dir || '').replace(/[\\:*?"<>|]/g, '/').replace(/\/{2,}/g, '/').replace(/^\/+|\/+$/g, '');
+  }
+
+  // 组合 chrome.downloads 的 filename 参数（相对下载文件夹）
+  function buildDownloadFilename(name, count) {
+    const dir = sanitizeDir(settings.dir);
+    const base = buildTargetName(settings.name, count);
+    return (dir ? dir + '/' : '') + base;
+  }
+
+  // ---- 工具函数 ----
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = 'status ' + (cls || '');
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function getDomain(url) {
+    try { return new URL(url).hostname; } catch { return ''; }
+  }
+
+  // blob → data URL（可靠下载的关键）
+  // 注：近期 Chromium 已不再为 blob: URL 应用 downloads.download 的 filename，
+  // 文件名会退化为随机 UUID；data URL 是官方确认的可靠替代方案。
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error('读取 blob 失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // 生成短随机 token（8 位小写字母数字）
+  function genToken() {
+    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    let s = '';
+    for (let i = 0; i < 8; i++) s += chars[Math.floor(Math.random() * chars.length)];
+    return s;
+  }
+
+  // 在 data URL 的 mediatype 中注入 token：
+  // data:application/zip;base64,xxx → data:application/zip;token=abc12345;base64,xxx
+  // 目的：background 的 onDeterminingFilename 可从下载项 url 前缀（会被截断到 256 字符）
+  // 解析出 token，精确识别这是本扩展的哪一次下载，从而强制应用自定义文件名。
+  function injectToken(dataUrl, token) {
+    return dataUrl.replace(';base64,', ';token=' + token + ';base64,');
+  }
+
+  // 下载前向 background 登记目标文件名，由 onDeterminingFilename 强制应用
+  async function prepareDownloadName(token, filename) {
+    try {
+      await chrome.runtime.sendMessage({ type: 'PREPARE_DOWNLOAD_NAME', token, filename });
+    } catch (e) { /* 无 background 时静默，靠 filename 参数兜底 */ }
+  }
+
+  // 取目标格式的 MIME
+  function getMimeFor(fmt) {
+    if (fmt === 'jpg' || fmt === 'jpeg') return 'image/jpeg';
+    if (fmt === 'webp') return 'image/webp';
+    return 'image/png';
+  }
+
+  // 图片格式转换（参照原版 Image Harvest 的 canvas 技术）：
+  // blob → Image（用 objectURL，避免 CORS）→ canvas 绘制 → toBlob(目标MIME, 0.92)
+  // JPG 无透明通道，先铺白底避免黑背景。
+  function convertBlob(blob, targetFormat, quality = 0.92) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) { URL.revokeObjectURL(url); reject(new Error('画布不可用')); return; }
+          if (targetFormat === 'jpg' || targetFormat === 'jpeg') {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          }
+          ctx.drawImage(img, 0, 0);
+          canvas.toBlob((out) => {
+            URL.revokeObjectURL(url);
+            if (!out) { reject(new Error('格式转换失败')); return; }
+            resolve(out);
+          }, getMimeFor(targetFormat), quality);
+        } catch (e) { URL.revokeObjectURL(url); reject(e); }
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('图片加载失败')); };
+      img.src = url;
+    });
+  }
+
+  // 若设置了目标格式且与原格式不同，则转换；失败保留原图
+  async function maybeConvert(blob, origFormat) {
+    if (!settings.format || settings.format === origFormat || !(blob && blob.type && blob.type.startsWith('image/'))) {
+      return { blob, format: origFormat };
+    }
+    try {
+      return { blob: await convertBlob(blob, settings.format), format: settings.format };
+    } catch (e) {
+      return { blob, format: origFormat };
+    }
+  }
+
+  // 文件名中去掉图片扩展名，换成目标格式
+  function withExt(name, fmt) {
+    const cleaned = String(name || '').replace(/\.(png|jpe?g|webp|gif|svg|bmp|avif)$/i, '');
+    return cleaned + '.' + (fmt || 'png');
+  }
+
+  function basenameOf(path) {
+    return String(path || '').split('/').pop();
+  }
+
+  // 可靠命名下载：<a download> 锚点点击。
+  // 关键：download 属性由浏览器 UI 直接处理，不受 chrome.downloads filename
+  // 失效问题影响（原版 v9 即此方案，Ui.Vision 确认"Chrome 始终尊重名字"）。
+  // 子目录由 background 的 onDeterminingFilename 补充（若环境支持）。
+  async function anchorDownload(dataUrl, filename) {
+    const token = genToken();
+    const url = injectToken(dataUrl, token);
+    await prepareDownloadName(token, filename);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = basenameOf(filename);
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 1500);
+  }
+
+  // 统一下载入口：ZIP 或单图
+  // dataUrl：内容；filename：完整目标路径（子目录/名称.zip）
+  // 大文件（>40MB）退回 chrome.downloads（至少能下载），否则用锚点（可靠命名）
+  async function triggerDownload(dataUrl, filename) {
+    const sizeGuess = Math.floor(dataUrl.length * 0.75);
+    if (sizeGuess > 40 * 1024 * 1024) {
+      const token = genToken();
+      const url = injectToken(dataUrl, token);
+      await prepareDownloadName(token, filename);
+      await chrome.downloads.download({ url, filename, saveAs: false });
+      return;
+    }
+    await anchorDownload(dataUrl, filename);
+  }
+
+  function formatBytes(b) {
+    if (!b || b <= 0) return '';
+    if (b < 1024) return b + ' B';
+    if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+    return (b / 1048576).toFixed(1) + ' MB';
+  }
+
+  // 小图标判断（对齐原版：≤64px 时用紧凑缩略图）
+  function isSmallIcon(img) {
+    return img.width > 0 && img.height > 0 && Math.max(img.width, img.height) <= 64;
+  }
+
+  // ---- 取筛选+排序后的列表 ----
+  function getFiltered() {
+    const onlyImg = $('fOnlyImg').checked;
+    const visible = $('fVisible').checked;
+    const minW = parseInt($('fMinW').value, 10) || 0;
+    const minH = parseInt($('fMinH').value, 10) || 0;
+    const fmt = $('fFormat').value;
+    const selOnly = $('fSel').checked;
+    const sort = $('fSort').value;
+
+    let list = allImages.filter((img) => {
+      if (onlyImg && img.type !== 'img') return false;
+      if (visible && !img.visible) return false;
+      if (img.width < minW || img.height < minH) return false;
+      if (fmt && img.format !== fmt) return false;
+      if (selOnly && !selected.has(img.url)) return false;
+      return true;
+    });
+
+    if (sort === 'area-desc') list.sort((a, b) => (b.width * b.height) - (a.width * a.height));
+    else if (sort === 'area-asc') list.sort((a, b) => (a.width * a.height) - (b.width * b.height));
+    else if (sort === 'format') list.sort((a, b) => String(a.format).localeCompare(String(b.format)));
+
+    return list;
+  }
+
+  // ---- 内联 SVG 图标 ----
+  const ICONS = {
+    download: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    open: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+    copy: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>'
+  };
+
+  // ---- 渲染卡片 ----
+  function renderGrid() {
+    const list = getFiltered();
+    grid.innerHTML = '';
+    $('count').textContent = String(allImages.length);
+    $('pageTitle').textContent = tabTitle || '';
+
+    if (!list.length) {
+      grid.innerHTML = '<div class="empty">没有符合条件的图片</div>';
+    }
+    for (const img of list) {
+      const card = document.createElement('div');
+      card.className = 'card' + (selected.has(img.url) ? ' selected' : '');
+      card.dataset.url = img.url;
+      const dims = img.width ? `${img.width}×${img.height}` : '';
+      const sizeTxt = img.fileSizeText || '';
+      const typeBadge = img.type !== 'img' ? `<span class="badge">${esc(img.type)}</span>` : '';
+
+      card.innerHTML =
+        '<div class="check">✓</div>' +
+        typeBadge +
+        `<div class="thumb-wrap${isSmallIcon(img) ? ' thumb-small' : ''}"><img loading="lazy" src="${esc(img.url)}" alt=""></div>` +
+        `<div class="info"><div class="tags">` +
+        `<span class="tag format">${esc((img.format || 'unknown').toUpperCase())}</span>` +
+        (dims ? `<span class="tag dims">${esc(dims)}</span>` : '') +
+        (sizeTxt ? `<span class="tag size">${esc(sizeTxt)}</span>` : '') +
+        `</div><div class="actions">` +
+        `<button class="btn-dl" title="下载此图" data-action="dl">${ICONS.download}</button>` +
+        `<button class="btn-open" title="新标签页打开" data-action="open">${ICONS.open}</button>` +
+        `<button class="btn-copy" title="复制URL" data-action="copy">${ICONS.copy}</button>` +
+        `</div></div>` +
+        `<div class="url-row"><div class="url" title="${esc(img.url)}">${esc(img.url)}</div>` +
+        `<div class="url-actions"><button class="btn-copy" title="复制URL" data-action="copy">${ICONS.copy}</button>` +
+        `<button class="btn-open" title="新标签页打开" data-action="open">${ICONS.open}</button></div></div>`;
+
+      // 点击卡片（非按钮区域）→ 勾选
+      card.addEventListener('click', (e) => {
+        const btn = e.target.closest('button');
+        if (btn) { handleAction(btn.dataset.action, img); return; }
+        if (selected.has(img.url)) selected.delete(img.url);
+        else selected.add(img.url);
+        updateSelectedCount();
+        renderGrid();
+      });
+
+      grid.appendChild(card);
+    }
+    updateSelectedCount();
+    startSizeFetch();
+  }
+
+  // ---- 单项操作 ----
+  function handleAction(action, img) {
+    if (action === 'dl') {
+      downloadSingle(img);
+    } else if (action === 'open') {
+      window.open(img.url, '_blank');
+    } else if (action === 'copy') {
+      navigator.clipboard.writeText(img.url).then(() => setStatus('URL 已复制', 'ok'));
+    }
+  }
+
+  // ---- 单图下载 ----
+  async function downloadSingle(img) {
+    try {
+      setStatus('正在下载单张图片…');
+      const blob = await fetchBlob(img.url);
+      const { blob: finalBlob, format: finalFormat } = await maybeConvert(blob, img.format);
+      const dataUrl = await blobToDataUrl(finalBlob);
+      const dir = sanitizeDir(settings.dir);
+      const target = (dir ? dir + '/' : '') + singleFilename(img, finalFormat);
+      await triggerDownload(dataUrl, target);
+      setStatus('单图下载已开始', 'ok');
+    } catch (e) {
+      setStatus('下载失败：' + e.message, 'error');
+    }
+  }
+
+  function singleFilename(img, fmt) {
+    const ext = (fmt && fmt !== '未知' ? fmt : 'png');
+    let base = '';
+    try { base = decodeURIComponent(new URL(img.url).pathname.split('/').pop() || '').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60); } catch {}
+    return withExt(base || 'image', ext);
+  }
+
+  // ---- 抓取图片 blob（CORS 直连 → 后台代理回退）----
+  async function fetchBlob(url) {
+    try {
+      const r = await fetch(url, { mode: 'cors' });
+      if (r.ok) { const b = await r.blob(); if (b.size > 0) return b; }
+    } catch (e) { /* fallback */ }
+    const resp = await chrome.runtime.sendMessage({ type: 'FETCH_IMAGE_DATA', url });
+    if (!resp || !resp.success) throw new Error((resp && resp.error) || '抓取失败');
+    return (await fetch(resp.dataUrl)).blob();
+  }
+
+  // ---- 异步获取文件大小（并发受限）----
+  const sizeCache = new Map();
+  let sizeQueue = [];
+  let sizeInFlight = 0;
+  const SIZE_CONCURRENCY = 6;
+
+  function startSizeFetch() {
+    const missing = allImages.filter((img) => !img.fileSizeText && !sizeCache.has(img.url) && !img._sizeFetching);
+    for (const img of missing) {
+      if (sizeQueue.some((q) => q.url === img.url)) continue;
+      img._sizeFetching = true;
+      sizeQueue.push(img);
+    }
+    pumpSizeQueue();
+  }
+
+  function pumpSizeQueue() {
+    while (sizeInFlight < SIZE_CONCURRENCY && sizeQueue.length) {
+      const img = sizeQueue.shift();
+      sizeInFlight++;
+      chrome.runtime.sendMessage({ type: 'FETCH_IMAGE_META', url: img.url })
+        .then((resp) => {
+          if (resp && resp.success && resp.size) {
+            img.fileSizeText = formatBytes(resp.size);
+            sizeCache.set(img.url, resp.size);
+            refreshCardSize(img);
+          }
+        })
+        .catch(() => {})
+        .finally(() => { sizeInFlight--; pumpSizeQueue(); });
+    }
+  }
+
+  function refreshCardSize(img) {
+    // 找到对应卡片并就地更新大小标签（避免整页重排）
+    const card = grid.querySelector(`.card[data-url="${cssEscape(img.url)}"]`);
+    if (!card) return;
+    const tags = card.querySelector('.tags');
+    const existing = tags.querySelector('.tag.size');
+    const dims = img.width ? `${img.width}×${img.height}` : '';
+    if (existing) existing.textContent = img.fileSizeText;
+    else {
+      const span = document.createElement('span');
+      span.className = 'tag size';
+      span.textContent = img.fileSizeText;
+      tags.appendChild(span);
+    }
+  }
+
+  function cssEscape(s) {
+    // 简单转义 URL 作为属性选择器
+    return String(s).replace(/["\\]/g, '\\$&');
+  }
+
+  function updateSelectedCount() {
+    const n = selected.size;
+    const btn = $('btnDownloadZip');
+    btn.disabled = n === 0;
+    btn.textContent = n > 0 ? `打包 ZIP (${n})` : '打包 ZIP';
+    $('btnSelectAll').textContent = selected.size >= getFiltered().length ? '取消全选' : '全选';
+  }
+
+  // ---- 抓取图片 ----
+  async function fetchImages() {
+    selected.clear();
+    setStatus('正在扫描当前页面…');
+    try {
+      const resp = await chrome.runtime.sendMessage({ type: 'GET_IMAGES' });
+      if (!resp || !resp.success) throw new Error((resp && resp.error) || '扫描失败');
+      allImages = resp.images || [];
+      tabUrl = resp.tabUrl || tabUrl;
+      tabTitle = resp.tabTitle || '';
+      renderGrid();
+      if (!allImages.length) setStatus('页面没有找到图片');
+      else setStatus(`找到 ${allImages.length} 张图片`);
+    } catch (e) {
+      setStatus('错误：' + e.message, 'error');
+      allImages = [];
+      renderGrid();
+    }
+  }
+
+  // ---- 实时新图（无限滚动页面自动追加）----
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === 'IMAGES_DISCOVERED' && Array.isArray(msg.images) && msg.images.length) {
+      const knownUrls = new Set(allImages.map((i) => i.url));
+      let added = 0;
+      for (const img of msg.images) {
+        if (!knownUrls.has(img.url)) { allImages.push(img); knownUrls.add(img.url); added++; }
+      }
+      if (added > 0) {
+        renderGrid();
+        setStatus(`找到 ${allImages.length} 张图片（实时新增 ${added} 张）`, 'ok');
+      }
+    }
+  });
+
+  // ---- 打包 ZIP 下载 ----
+  async function downloadZip() {
+    const selectedImages = getFiltered().filter((img) => selected.has(img.url));
+    if (!selectedImages.length) return;
+
+    setStatus(`正在下载 0/${selectedImages.length} …`);
+    const btn = $('btnDownloadZip');
+    btn.disabled = true;
+
+    try {
+      const zip = new JSZip();
+      const domain = getDomain(tabUrl) || 'images';
+      const folder = zip.folder(domain);
+      const failed = [];
+
+      let completed = 0;
+      let next = 0;
+      const CONCURRENCY = 4;
+      const executing = new Set();
+
+      const filenameFor = (img, idx, fmt) => {
+        const orig = (() => { try { return decodeURIComponent(new URL(img.url).pathname.split('/').pop() || ''); } catch { return ''; } })();
+        const safe = orig.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
+        return `image_${String(idx + 1).padStart(3, '0')}_${withExt(safe || 'img', fmt)}`;
+      };
+
+      const downloadOne = async (img, idx) => {
+        try {
+          const blob = await fetchBlob(img.url);
+          const { blob: finalBlob, format: finalFormat } = await maybeConvert(blob, img.format);
+          folder.file(filenameFor(img, idx, finalFormat), finalBlob);
+        } catch (e) {
+          failed.push(img.url);
+        }
+        completed++;
+        setStatus(`正在下载 ${completed}/${selectedImages.length} …`);
+      };
+
+      while (next < selectedImages.length) {
+        while (executing.size < CONCURRENCY && next < selectedImages.length) {
+          const idx = next++;
+          const p = downloadOne(selectedImages[idx], idx).then(() => executing.delete(p));
+          executing.add(p);
+        }
+        if (executing.size) await Promise.race(executing);
+      }
+      if (executing.size) await Promise.allSettled(executing);
+
+      if (failed.length) {
+        folder.file('_failed.txt', '下载失败的图片：\n' + failed.join('\n'));
+      }
+
+      const content = await zip.generateAsync({ type: 'blob' });
+      // 使用用户设定的子目录 + 命名模板生成下载目标
+      const dlFilename = buildDownloadFilename(settings.name, selectedImages.length) + '.zip';
+      // 用 data URL 触发下载（锚点方案：可靠命名；blob URL 在近期 Chromium 中会忽略 filename）
+      const dataUrl = await blobToDataUrl(content);
+      await triggerDownload(dataUrl, dlFilename);
+
+      // 回读 chrome.downloads 记录，显示【实际】保存的位置（若与设定不符会直接暴露）
+      let actual = dlFilename;
+      try {
+        const items = await chrome.downloads.search({ query: [dlFilename.replace(/\\/g, '/').split('/').pop()], orderBy: ['-startTime'], limit: 1 });
+        if (items && items[0] && items[0].filename) {
+          actual = items[0].filename.replace(/\\/g, '/').split('/').slice(-3).join('/');
+        }
+      } catch (e) { /* 保持设定值 */ }
+
+      const msg = `已保存到「${actual}」（${selectedImages.length - failed.length}/${selectedImages.length} 张）` +
+        (failed.length ? `，${failed.length} 张失败见 _failed.txt` : '');
+      setStatus(msg, failed.length ? 'error' : 'ok');
+    } catch (e) {
+      setStatus('错误：' + e.message, 'error');
+    } finally {
+      btn.disabled = selected.size === 0;
+    }
+  }
+
+  // ---- 事件绑定 ----
+  $('btnRescan').addEventListener('click', fetchImages);
+  $('btnSelectAll').addEventListener('click', () => {
+    const list = getFiltered();
+    const allSelected = list.length && list.every((i) => selected.has(i.url));
+    if (allSelected) list.forEach((i) => selected.delete(i.url));
+    else list.forEach((i) => selected.add(i.url));
+    renderGrid();
+  });
+  $('btnClear').addEventListener('click', () => { selected.clear(); renderGrid(); });
+  $('btnDownloadZip').addEventListener('click', downloadZip);
+  ['fOnlyImg', 'fVisible', 'fSel', 'fSort'].forEach((id) => $(id).addEventListener('change', renderGrid));
+  ['fMinW', 'fMinH', 'fFormat'].forEach((id) => $(id).addEventListener('change', renderGrid));
+
+  // ---- 设置面板 ----
+  const settingsPanel = $('settingsPanel');
+  $('btnSettings').addEventListener('click', () => {
+    settingsPanel.hidden = !settingsPanel.hidden;
+  });
+
+  // 读取当前输入框值到内存 settings
+  function applySettingsFromInputs() {
+    settings.dir = $('setDir').value.trim();
+    settings.name = $('setName').value.trim() || DEFAULT_SETTINGS.name;
+    settings.format = $('setFormat').value || '';
+  }
+
+  // 预览实际下载目标（供状态栏提示）
+  function previewTarget() {
+    const dir = sanitizeDir(settings.dir);
+    const base = buildTargetName(settings.name, 0) + '.zip';
+    return (dir ? dir + '/' : '下载根目录/') + base;
+  }
+
+  // 保存到 storage（showMsg=true 时提示并收起面板）
+  function saveSettings(showMsg) {
+    applySettingsFromInputs();
+    chrome.storage.local.set({ dlSettings: settings }, () => {
+      if (showMsg) {
+        setStatus('设置已保存，将下载到：' + previewTarget(), 'ok');
+        settingsPanel.hidden = true;
+      }
+    });
+  }
+
+  // 自动保存：输入即生效，防抖 600ms 写 storage，无需手动点按钮
+  let autoSaveTimer = null;
+  function scheduleAutoSave() {
+    applySettingsFromInputs();
+    if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(() => {
+      chrome.storage.local.set({ dlSettings: settings }, () => {
+        setStatus('设置已自动保存，将下载到：' + previewTarget(), 'ok');
+      });
+    }, 600);
+  }
+
+  $('btnSaveSettings').addEventListener('click', () => saveSettings(true));
+  $('btnResetSettings').addEventListener('click', () => {
+    settings = { ...DEFAULT_SETTINGS };
+    $('setDir').value = '';
+    $('setName').value = DEFAULT_SETTINGS.name;
+    $('setFormat').value = '';
+    chrome.storage.local.set({ dlSettings: settings }, () => setStatus('已恢复默认设置', 'ok'));
+  });
+  // 输入即自动保存
+  $('setDir').addEventListener('input', scheduleAutoSave);
+  $('setName').addEventListener('input', scheduleAutoSave);
+  $('setFormat').addEventListener('change', scheduleAutoSave);
+
+  // 初始化：读取已保存设置并填充输入框
+  chrome.storage.local.get(['dlSettings'], (res) => {
+    if (res.dlSettings) {
+      settings.dir = res.dlSettings.dir || '';
+      settings.name = res.dlSettings.name || DEFAULT_SETTINGS.name;
+      settings.format = res.dlSettings.format || '';
+    }
+    $('setDir').value = settings.dir;
+    $('setName').value = settings.name;
+    $('setFormat').value = settings.format || '';
+  });
+
+  // ---- 启动 ----
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    if (tabs && tabs[0] && tabs[0].url) tabUrl = tabs[0].url;
+    fetchImages();
+  });
+})();
